@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Grabaciones y transcripciones (por si se copian aquí por error)
+*.wav
+*.pcm
+transcripcion*.txt
+errores.txt
+info.json
+config.json
