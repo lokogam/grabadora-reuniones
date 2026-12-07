@@ -13,6 +13,7 @@ Aplicación de escritorio para **Windows** que graba tus reuniones (Meet, Zoom, 
 - **Lista de reuniones** con nombre, fecha, hora, duración y estado. Puedes renombrar, escuchar, abrir la carpeta, eliminar o volver a transcribir.
 - Sube automáticamente el volumen de micrófonos muy bajos (por ejemplo, el de la cámara) para que la transcripción salga bien.
 - Recuerda el micrófono elegido.
+- **Tema oscuro** (predeterminado) **o claro**: se cambia con el botón de arriba a la derecha y se recuerda.
 
 ## 📋 Requisitos
 
@@ -60,7 +61,7 @@ $s.Save()
 ## ▶️ Uso
 
 1. Abre el programa (icono del escritorio o **`Iniciar grabadora.bat`**).
-2. Elige tu **micrófono** en la lista.
+2. Elige tu **micrófono** en la lista. Si conectaste o quitaste uno con el programa abierto, pulsa **🔄 Actualizar** para volver a buscarlos.
 3. Pulsa **● Grabar**. Verás el tiempo en rojo y la transcripción en vivo abajo.
 4. Pulsa **■ Detener**. El audio se guarda y comienza la transcripción final (el estado se ve en la lista).
 5. Con una reunión seleccionada:
@@ -78,7 +79,7 @@ $s.Save()
 
 ```
 Documentos\Reuniones grabadas\
-├── config.json                 ← micrófono elegido
+├── config.json                 ← micrófono y tema elegidos
 ├── errores.txt                 ← registro de errores (si los hay)
 └── 2026-10-26_15-30-00\        ← una carpeta por reunión
     ├── info.json               ← nombre, fecha, duración, estado

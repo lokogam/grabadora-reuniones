@@ -38,8 +38,17 @@ except ImportError:
 # ----------------------------- Ajustes -----------------------------
 SR = 16000            # calidad del audio (16 kHz es lo ideal para transcribir)
 BLOQUE = 1600         # 0.1 segundos por bloque
-ROJO = "#d00000"      # color del texto mientras graba
-VERDE = "#1a8a1a"     # color del texto cuando no graba
+TEMA_PREDETERMINADO = "oscuro"   # "oscuro" o "claro"
+TEMAS = {
+    "oscuro": dict(fondo="#1e1f22", panel="#2b2d31", campo="#25272b", texto="#e8e8ea",
+                   suave="#9aa0a6", borde="#3a3d43", boton="#34373d", boton_activo="#454950",
+                   seleccion="#2f6fd6", rojo="#ff6b6b", verde="#5cd17a",
+                   yo="#6fb3ff", otra="#ffb066"),
+    "claro": dict(fondo="#f3f3f5", panel="#e4e4e8", campo="#ffffff", texto="#1b1b1f",
+                  suave="#666666", borde="#c4c4ca", boton="#e4e4e8", boton_activo="#d4d4da",
+                  seleccion="#2f6fd6", rojo="#d00000", verde="#1a8a1a",
+                  yo="#0b5cad", otra="#a14b00"),
+}
 MODELO = "small"     # "base" = más rápido, "small" = equilibrado, "medium" = más preciso
 CARPETA = os.path.join(os.path.expanduser("~"), "Documents", "Reuniones grabadas")
 os.makedirs(CARPETA, exist_ok=True)
@@ -136,6 +145,33 @@ def guardar_config(**cambios):
     cfg.update(cambios)
     with open(RUTA_CONFIG, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+def listar_mics():
+    """Pregunta a Windows qué micrófonos hay conectados AHORA."""
+    return [m.name for m in sc.all_microphones() if "Steam" not in m.name]
+
+
+def elegir_mic(mics, preferido=None):
+    if preferido in mics:
+        return preferido
+    try:
+        predet = sc.default_microphone().name
+    except Exception:
+        predet = mics[0] if mics else ""
+    return next((n for n in mics if "Realtek" in n), predet)
+
+
+def barra_titulo(root, oscuro):
+    """Pone la barra de título de Windows en oscuro o claro (Windows 10/11)."""
+    try:
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        valor = ctypes.c_int(1 if oscuro else 0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(valor),
+                                                   ctypes.sizeof(valor))
+    except Exception:
+        pass
 
 
 def leer_info(carpeta):
@@ -418,29 +454,30 @@ class App:
         root.title("Grabadora de reuniones")
         root.geometry("760x640")
         root.minsize(620, 520)
-        estilo = ttk.Style()
-        estilo.configure("Grande.TButton", font=("Segoe UI", 12, "bold"), padding=8)
+        self.estilo = ttk.Style()
+        self.tema = leer_config().get("tema", TEMA_PREDETERMINADO)
+        if self.tema not in TEMAS:
+            self.tema = TEMA_PREDETERMINADO
 
         arriba = ttk.Frame(root, padding=12)
         arriba.pack(fill="x")
         self.boton = ttk.Button(arriba, text="●  Grabar", style="Grande.TButton",
                                 width=14, command=self.alternar)
         self.boton.pack(side="left")
-        self.etiqueta = ttk.Label(arriba, text="Listo para grabar", font=("Segoe UI", 12, "bold"),
-                                  foreground=VERDE)
+        self.etiqueta = ttk.Label(arriba, text="Listo para grabar", font=("Segoe UI", 12, "bold"))
         self.etiqueta.pack(side="left", padx=15)
+        self.boton_tema = ttk.Button(arriba, command=self.cambiar_tema)
+        self.boton_tema.pack(side="right")
 
         fila_mic = ttk.Frame(root, padding=(12, 0, 12, 8))
         fila_mic.pack(fill="x")
         ttk.Label(fila_mic, text="Micrófono:").pack(side="left")
-        self.mics = [m.name for m in sc.all_microphones() if "Steam" not in m.name]
-        predet = sc.default_microphone().name
-        guardado = leer_config().get("micrófono")
-        if guardado in self.mics:
-            elegido = guardado
-        else:
-            elegido = next((n for n in self.mics if "Realtek" in n), predet)
+        self.mics = listar_mics()
+        elegido = elegir_mic(self.mics, leer_config().get("micrófono"))
         self.var_mic = tk.StringVar(value=elegido)
+        self.aviso_mic = ttk.Label(fila_mic, text="")
+        self.aviso_mic.pack(side="right", padx=(8, 0))
+        ttk.Button(fila_mic, text="🔄 Actualizar", command=self.actualizar_mics).pack(side="right")
         self.combo_mic = ttk.Combobox(fila_mic, textvariable=self.var_mic, values=self.mics,
                                       state="readonly")
         self.combo_mic.pack(side="left", fill="x", expand=True, padx=8)
@@ -470,17 +507,17 @@ class App:
 
         panel = ttk.LabelFrame(root, text="Transcripción en vivo", padding=6)
         panel.pack(fill="both", expand=True, padx=12, pady=(8, 0))
-        self.estado_vivo = ttk.Label(panel, text="", foreground="#666666")
+        self.estado_vivo = ttk.Label(panel, text="")
         self.estado_vivo.pack(anchor="w")
         self.texto_vivo = tk.Text(panel, height=8, wrap="word", state="disabled",
-                                  font=("Segoe UI", 11))
+                                  font=("Segoe UI", 11), relief="flat", borderwidth=0,
+                                  highlightthickness=1, padx=6, pady=4)
         barra_vivo = ttk.Scrollbar(panel, orient="vertical", command=self.texto_vivo.yview)
         self.texto_vivo.configure(yscrollcommand=barra_vivo.set)
         barra_vivo.pack(side="right", fill="y")
         self.texto_vivo.pack(side="left", fill="both", expand=True)
-        self.texto_vivo.tag_configure("Yo", foreground="#0b5cad", font=("Segoe UI", 10, "bold"))
-        self.texto_vivo.tag_configure("Otra persona", foreground="#a14b00",
-                                      font=("Segoe UI", 10, "bold"))
+        self.texto_vivo.tag_configure("Yo", font=("Segoe UI", 10, "bold"))
+        self.texto_vivo.tag_configure("Otra persona", font=("Segoe UI", 10, "bold"))
         ttk.Button(abajo, text="📄 Ver texto",
                    command=lambda: self.abrir("transcripcion.txt")).pack(side="left")
         ttk.Button(abajo, text="🔊 Escuchar",
@@ -492,6 +529,7 @@ class App:
         ttk.Button(abajo, text="🔁 Transcribir de nuevo",
                    command=self.retranscribir).pack(side="right")
 
+        self.aplicar_tema()
         self.marcar_interrumpidas()
         self.nombrar_sin_nombre()
         self.refrescar()
@@ -510,6 +548,93 @@ class App:
             info = leer_info(c)
             if info and not info.get("estado", "").startswith(("✔", "Error")):
                 guardar_info(c, estado="Interrumpida → usa 'Transcribir de nuevo'")
+
+    # --- tema oscuro / claro ---
+    def color(self, nombre):
+        return TEMAS[self.tema][nombre]
+
+    def aplicar_tema(self):
+        t = TEMAS[self.tema]
+        s = self.estilo
+        s.theme_use("clam")
+        s.configure(".", background=t["fondo"], foreground=t["texto"], fieldbackground=t["campo"],
+                    bordercolor=t["borde"], lightcolor=t["fondo"], darkcolor=t["fondo"],
+                    troughcolor=t["panel"], focuscolor=t["seleccion"], arrowcolor=t["texto"],
+                    selectbackground=t["seleccion"], selectforeground="#ffffff",
+                    insertcolor=t["texto"], font=("Segoe UI", 10))
+        s.map(".", background=[("disabled", t["fondo"])], foreground=[("disabled", t["suave"])])
+        s.configure("TButton", background=t["boton"], lightcolor=t["boton"],
+                    darkcolor=t["boton"], padding=(10, 5))
+        s.map("TButton", background=[("pressed", t["boton_activo"]), ("active", t["boton_activo"])],
+              lightcolor=[("active", t["boton_activo"])], darkcolor=[("active", t["boton_activo"])])
+        s.configure("Grande.TButton", font=("Segoe UI", 12, "bold"), padding=8)
+        s.configure("TLabelframe", background=t["fondo"], bordercolor=t["borde"])
+        s.configure("TLabelframe.Label", background=t["fondo"], foreground=t["texto"],
+                    font=("Segoe UI", 10, "bold"))
+        s.configure("Treeview", background=t["campo"], fieldbackground=t["campo"],
+                    foreground=t["texto"], rowheight=24)
+        s.map("Treeview", background=[("selected", t["seleccion"])],
+              foreground=[("selected", "#ffffff")])
+        s.configure("Treeview.Heading", background=t["boton"], foreground=t["texto"],
+                    relief="flat", font=("Segoe UI", 10, "bold"))
+        s.map("Treeview.Heading", background=[("active", t["boton_activo"])])
+        s.configure("TCombobox", background=t["boton"], fieldbackground=t["campo"],
+                    foreground=t["texto"], arrowcolor=t["texto"], padding=4)
+        s.map("TCombobox", fieldbackground=[("readonly", t["campo"])],
+              foreground=[("readonly", t["texto"])], background=[("active", t["boton_activo"])],
+              selectbackground=[("readonly", t["campo"])], selectforeground=[("readonly", t["texto"])])
+        s.configure("TScrollbar", background=t["boton"], troughcolor=t["panel"],
+                    bordercolor=t["fondo"], arrowcolor=t["texto"])
+        s.map("TScrollbar", background=[("active", t["boton_activo"])])
+
+        self.root.configure(bg=t["fondo"])
+        # Lista desplegable del micrófono (es un widget de Tk clásico, no de ttk).
+        for opcion, valor in (("background", t["campo"]), ("foreground", t["texto"]),
+                              ("selectBackground", t["seleccion"]), ("selectForeground", "#ffffff")):
+            self.root.option_add(f"*TCombobox*Listbox.{opcion}", valor)
+        try:
+            lista = self.root.tk.call("ttk::combobox::PopdownWindow", self.combo_mic) + ".f.l"
+            self.root.tk.call(lista, "configure", "-background", t["campo"],
+                              "-foreground", t["texto"], "-selectbackground", t["seleccion"],
+                              "-selectforeground", "#ffffff")
+        except tk.TclError:
+            pass
+
+        self.texto_vivo.configure(bg=t["campo"], fg=t["texto"], insertbackground=t["texto"],
+                                  selectbackground=t["seleccion"], selectforeground="#ffffff",
+                                  highlightbackground=t["borde"], highlightcolor=t["borde"])
+        self.texto_vivo.tag_configure("Yo", foreground=t["yo"])
+        self.texto_vivo.tag_configure("Otra persona", foreground=t["otra"])
+        self.estado_vivo.configure(foreground=t["suave"])
+        self.aviso_mic.configure(foreground=t["suave"])
+        self.etiqueta.configure(foreground=t["rojo"] if self.grabando else t["verde"])
+        self.boton_tema.configure(text="☀ Tema claro" if self.tema == "oscuro" else "🌙 Tema oscuro")
+        barra_titulo(self.root, self.tema == "oscuro")
+
+    def cambiar_tema(self):
+        self.tema = "claro" if self.tema == "oscuro" else "oscuro"
+        guardar_config(tema=self.tema)
+        self.aplicar_tema()
+
+    # --- micrófono ---
+    def actualizar_mics(self):
+        """Vuelve a buscar micrófonos (por si conectaste o quitaste uno con el programa abierto)."""
+        try:
+            self.mics = listar_mics()
+        except Exception as e:
+            messagebox.showerror("Micrófonos", f"No se pudo leer la lista de micrófonos:\n\n{e}")
+            return
+        self.combo_mic.configure(values=self.mics)
+        if self.var_mic.get() not in self.mics:
+            self.var_mic.set(elegir_mic(self.mics))
+            if not self.grabando:
+                self.grabador.mic_nombre = self.var_mic.get() or None
+            guardar_config(micrófono=self.var_mic.get())
+        n = len(self.mics)
+        self.aviso_mic.configure(text=f"{n} micrófono{'s' if n != 1 else ''} encontrado{'s' if n != 1 else ''}")
+        if getattr(self, "_borrar_aviso", None):
+            self.root.after_cancel(self._borrar_aviso)
+        self._borrar_aviso = self.root.after(4000, lambda: self.aviso_mic.configure(text=""))
 
     def cambiar_mic(self, _evento=None):
         if self.grabando:
@@ -698,14 +823,14 @@ class App:
             self.vivo = None
             guardar_info(carpeta, duracion=duracion, estado="Guardando audio…")
             self.refrescar()
-            self.etiqueta.configure(text="Listo para grabar", foreground=VERDE)
+            self.etiqueta.configure(text="Listo para grabar", foreground=self.color("verde"))
             threading.Thread(target=self.procesar, args=(carpeta, vivo), daemon=True).start()
 
     def tic(self):
         if not self.grabando:
             return
         seg = time.perf_counter() - self.grabador.inicio
-        self.etiqueta.configure(text=f"🔴 Grabando…  {fmt_tiempo(seg)}", foreground=ROJO)
+        self.etiqueta.configure(text=f"🔴 Grabando…  {fmt_tiempo(seg)}", foreground=self.color("rojo"))
         if self.grabador.errores and not self.aviso_error_mostrado:
             self.aviso_error_mostrado = True
             messagebox.showwarning("Problema con el audio",
