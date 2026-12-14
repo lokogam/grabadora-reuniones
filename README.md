@@ -14,7 +14,9 @@ Aplicación de escritorio para **Windows** que graba tus reuniones (Meet, Zoom, 
 - **Vive en la bandeja** (junto al reloj): la **X** esconde la ventana y el programa sigue escuchando los atajos. Icono gris = en espera, rojo = grabando, ámbar = en pausa. Clic en el icono abre la ventana; clic derecho: grabar, pausar, iniciar con Windows, salir.
 - **Iniciar con Windows** (casilla abajo o menú de la bandeja): arranca escondido en la bandeja, listo para `Ctrl+Alt+G`.
 - **Pausar y reanudar** sin cortar la reunión: el tiempo en pausa no se graba y las dos pistas siguen sincronizadas.
-- **Lista de reuniones** con nombre, fecha, hora, duración y estado, y **los botones de cada reunión en su propia fila** (ver texto, escuchar, carpeta, renombrar, transcribir de nuevo, eliminar). La reunión en curso muestra ⏸ / ▶ y ■ en su fila.
+- **Lista de reuniones** con nombre, fecha, hora, duración y estado, y **los botones de cada reunión en su propia fila** (ver texto, escuchar, carpeta, renombrar, eliminar). La reunión en curso muestra ⏸ / ▶ y ■ en su fila.
+- **Tú decides cuándo transcribir**: cada reunión tiene **▶ Transcribir**, **■ Parar** (se retoma después) y **🔁 Rehacer**. Con la transcripción automática apagada, la reunión queda «Sin transcribir» y no gasta procesador; **▶ Transcribir pendientes** las procesa todas, una tras otra, cuando te convenga.
+- **⚙ Configuración**: carpeta donde se guardan las reuniones (ofrece mover las que ya hay), transcribir automáticamente o no, transcripción en vivo sí/no, modelo, idioma, tu nombre y el de los demás en el texto, atajos de teclado, iniciar con Windows y tema.
 - Sube automáticamente el volumen de micrófonos muy bajos (por ejemplo, el de la cámara) para que la transcripción salga bien.
 - Recuerda el micrófono elegido.
 - **Tema oscuro** (predeterminado) **o claro**: se cambia con el botón de arriba a la derecha y se recuerda.
@@ -76,17 +78,18 @@ $s.Save()
 | 📄 Ver texto | Abre la transcripción (doble clic en la fila hace lo mismo) |
 | 🔊 Escuchar | Reproduce el audio mezclado |
 | 📁 Abrir carpeta | Abre la carpeta de la reunión (**📁 Carpeta de reuniones**, abajo, abre la general) |
+| ▶ Transcribir · ■ Parar · 🔁 Rehacer | Inicia, detiene o repite la transcripción de esa reunión (una a la vez; las demás esperan su turno) |
 | ✏ Renombrar | Cambia el nombre de la reunión |
-| 🔁 Transcribir de nuevo | Repite la transcripción (útil si se interrumpió) |
 | 🗑 Eliminar | Borra audio y transcripción. Clic selecciona, `Ctrl+clic` suma varias, `Ctrl+A` todas, `Supr` borra las seleccionadas |
 
-Los atajos se pueden cambiar en `config.json` con `"atajo_grabar"` y `"atajo_pausa"` (por ejemplo `"ctrl+shift+f9"`). Si otro programa ya usa la combinación, la grabadora lo avisa al abrir.
+Los atajos se cambian en **⚙ Configuración** (por ejemplo `ctrl+shift+f9`). Si otro programa ya usa la combinación, la grabadora lo avisa.
+
+La configuración se guarda en `%APPDATA%\GrabadoraReuniones\config.json`, aparte de las reuniones, para que la carpeta de reuniones se pueda cambiar.
 
 ## 📁 Dónde se guarda todo
 
 ```
-Documentos\Reuniones grabadas\
-├── config.json                 ← micrófono y tema elegidos
+Documentos\Reuniones grabadas\    ← o la carpeta que elijas en ⚙ Configuración
 ├── errores.txt                 ← registro de errores (si los hay)
 └── 2026-10-26_15-30-00\        ← una carpeta por reunión
     ├── info.json               ← nombre, fecha, duración, estado
@@ -113,13 +116,18 @@ Duración: 00:42:10
 
 ## ⚙️ Ajustes
 
-Al inicio de `grabadora.py`:
+Todo se cambia en **⚙ Configuración** (arriba a la derecha):
 
-| Variable | Por defecto | Descripción |
+| Ajuste | Por defecto | Descripción |
 |---|---|---|
-| `MODELO` | `"small"` | `"base"` = más rápido · `"small"` = equilibrado · `"medium"` = más preciso (más lento) |
-| `CARPETA` | `Documentos\Reuniones grabadas` | Dónde se guardan las reuniones |
-| `SR` | `16000` | Frecuencia de muestreo (16 kHz es lo ideal para Whisper) |
+| Carpeta de reuniones | `Documentos\Reuniones grabadas` | Al cambiarla ofrece mover allá las reuniones existentes |
+| Transcribir automáticamente | Sí | Si se apaga, se transcribe a mano con ▶ Transcribir |
+| Transcripción en vivo | Sí | Si se apaga, durante la reunión solo se graba el audio |
+| Modelo | `small` | `base` = más rápido · `small` = equilibrado · `medium` = más preciso (más lento) |
+| Idioma | Español | Español, inglés o detectar automáticamente |
+| Nombres | `Yo` / `Otra persona` | Cómo aparece cada pista en la transcripción |
+| Atajos | `Ctrl+Alt+G` / `Ctrl+Alt+P` | Grabar/detener y pausar/reanudar |
+| Iniciar con Windows | No | Arranca escondida en la bandeja |
 
 ## 🛠️ Solución de problemas
 
@@ -127,9 +135,9 @@ Al inicio de `grabadora.py`:
 - **No se graba a la otra persona** → el audio de la reunión debe salir por el **dispositivo de salida predeterminado** de Windows (parlantes/audífonos).
 - **Mi voz no aparece** → revisa que el micrófono correcto esté elegido en la lista.
 - **La primera transcripción tarda** → la primera vez descarga el modelo (~500 MB).
-- **"En vivo: atrasada"** → el PC no alcanza a transcribir en tiempo real; no pasa nada, se completa al detener. Puedes usar `MODELO = "base"`.
-- **Se cortó la luz / se cerró el programa** → al abrirlo pregunta si quieres recuperar la grabación. También puedes usar **🔁 Transcribir de nuevo**.
-- Los errores quedan en `Documentos\Reuniones grabadas\errores.txt`.
+- **"En vivo: atrasada"** → el PC no alcanza a transcribir en tiempo real; no pasa nada, se completa al detener. Puedes elegir el modelo `base` o apagar la transcripción en vivo en ⚙ Configuración.
+- **Se cortó la luz / se cerró el programa** → al abrirlo pregunta si quieres recuperar la grabación. Después pulsa **▶ Transcribir** en su fila.
+- Los errores quedan en `errores.txt`, dentro de la carpeta de reuniones.
 
 ## 📦 Archivos del proyecto
 
