@@ -16,6 +16,7 @@ Aplicación de escritorio para **Windows** que graba tus reuniones (Meet, Zoom, 
 - **Pausar y reanudar** sin cortar la reunión: el tiempo en pausa no se graba y las dos pistas siguen sincronizadas.
 - **Lista de reuniones** con nombre, fecha, hora, duración y estado, y **los botones de cada reunión en su propia fila** (ver texto, escuchar, carpeta, renombrar, eliminar). La reunión en curso muestra ⏸ / ▶ y ■ en su fila.
 - **Tú decides cuándo transcribir**: cada reunión tiene **▶ Transcribir**, **■ Parar** (se retoma después) y **🔁 Rehacer**. Con la transcripción automática apagada, la reunión queda «Sin transcribir» y no gasta procesador; **▶ Transcribir pendientes** las procesa todas, una tras otra, cuando te convenga.
+- **Separa a cada persona que habla por el PC** (opcional): al transcribir, agrupa por su voz a los demás participantes y los escribe como **Persona 1, Persona 2, Persona 3…** (Persona 1 = quien más habla). Funciona sin internet con [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx); suma ~1-2 min por hora de reunión y la primera vez descarga un modelo de 25 MB. Puede equivocarse cuando dos hablan a la vez o con voces muy parecidas.
 - **⚙ Configuración**: carpeta donde se guardan las reuniones (ofrece mover las que ya hay), transcribir automáticamente o no, transcripción en vivo sí/no, modelo, idioma, tu nombre y el de los demás en el texto, atajos de teclado, iniciar con Windows y tema.
 - Sube automáticamente el volumen de micrófonos muy bajos (por ejemplo, el de la cámara) para que la transcripción salga bien.
 - Recuerda el micrófono elegido.
@@ -126,6 +127,7 @@ Todo se cambia en **⚙ Configuración** (arriba a la derecha):
 | Modelo | `small` | `base` = más rápido · `small` = equilibrado · `medium` = más preciso (más lento) |
 | Idioma | Español | Español, inglés o detectar automáticamente |
 | Nombres | `Yo` / `Otra persona` | Cómo aparece cada pista en la transcripción |
+| Separar las voces de los demás | No | Persona 1, Persona 2… en vez de «Otra persona» (solo en la transcripción final) |
 | Atajos | `Ctrl+Alt+G` / `Ctrl+Alt+P` | Grabar/detener y pausar/reanudar |
 | Iniciar con Windows | No | Arranca escondida en la bandeja |
 

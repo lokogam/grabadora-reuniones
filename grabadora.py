@@ -82,7 +82,12 @@ PREDETERMINADOS = {
     "idioma": "es",              # "es", "en" o "auto"
     "nombre_yo": "Yo",
     "nombre_otra": "Otra persona",
+    "separar_voces": False,      # separar a los demás en Persona 1, Persona 2… (necesita sherpa-onnx)
+    "umbral_voces": 0.5,         # más alto = separa más (más personas); más bajo = junta más
 }
+# Modelo de huellas de voz (25 MB). Se descarga solo la primera vez que se separan voces.
+URL_MODELO_VOZ = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+                  "speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx")
 MODELOS = (("base", "base: rápido, menos preciso"),
            ("small", "small: equilibrado (recomendado)"),
            ("medium", "medium: más preciso, más lento (descarga ~1,5 GB)"))
@@ -141,6 +146,83 @@ def idioma_whisper():
 def es_alucinacion(texto):
     t = texto.lower()
     return any(a in t for a in ALUCINACIONES)
+
+
+RUTA_MODELO_VOZ = os.path.join(DIR_CONFIG, "modelos", "voz_wespeaker.onnx")
+
+
+def hay_separador_voces():
+    import importlib.util
+    return importlib.util.find_spec("sherpa_onnx") is not None
+
+
+def agrupar_huellas(H, umbral):
+    """Junta las huellas de voz más parecidas (coseno con el promedio de cada grupo)
+    mientras se parezcan más que 'umbral'. Devuelve listas de índices."""
+    grupos = [[i] for i in range(len(H))]
+    centros = H.copy()
+    while len(grupos) > 1:
+        sim = centros @ centros.T
+        np.fill_diagonal(sim, -1)
+        i, j = np.unravel_index(int(sim.argmax()), sim.shape)
+        if sim[i, j] < umbral:
+            break
+        grupos[i] += grupos[j]
+        c = H[grupos[i]].mean(0)
+        centros[i] = c / np.linalg.norm(c)
+        del grupos[j]
+        centros = np.delete(centros, j, 0)
+    return grupos
+
+
+def separar_voces(audio, frases, revisar, avisar_estado):
+    """Dice quién dijo cada frase del audio del PC: [1, 1, 2, 1, 3…] (1 = quien más habla).
+    Saca una huella de voz por frase y agrupa las que se parecen. ~1-2 min por hora de audio."""
+    import sherpa_onnx
+    if not os.path.exists(RUTA_MODELO_VOZ):
+        import urllib.request
+        avisar_estado("Descargando el modelo de voces (25 MB, solo la 1.ª vez)…")
+        os.makedirs(os.path.dirname(RUTA_MODELO_VOZ), exist_ok=True)
+        urllib.request.urlretrieve(URL_MODELO_VOZ, RUTA_MODELO_VOZ + ".tmp")
+        os.replace(RUTA_MODELO_VOZ + ".tmp", RUTA_MODELO_VOZ)
+    avisar_estado("Separando las voces de los demás…")
+    extractor = sherpa_onnx.SpeakerEmbeddingExtractor(
+        sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=RUTA_MODELO_VOZ, num_threads=4))
+    indices, huellas = [], []
+    for k, (inicio, fin, _) in enumerate(frases):
+        revisar()
+        trozo = audio[int(inicio * SR):int(fin * SR)]
+        if len(trozo) < SR:  # menos de 1 s: la huella no es fiable
+            continue
+        s = extractor.create_stream()
+        s.accept_waveform(SR, trozo)
+        s.input_finished()
+        v = np.array(extractor.compute(s), np.float32)
+        indices.append(k)
+        huellas.append(v / (np.linalg.norm(v) or 1.0))
+    if not huellas:
+        return [1] * len(frases)
+    H = np.stack(huellas)
+    grupos = agrupar_huellas(H, float(ajuste("umbral_voces")))
+    duracion = lambda g: sum(frases[indices[i]][1] - frases[indices[i]][0] for i in g)
+    # Un "grupo" de 1-2 frases y pocos segundos suele ser una tos, un ruido o una frase
+    # cortada, no una persona nueva: esas frases pasan a la persona más parecida.
+    grandes = [g for g in grupos if len(g) >= 3 or duracion(g) >= 15]
+    if grandes and len(grandes) < len(grupos):
+        centros = np.stack([H[g].mean(0) for g in grandes])
+        centros /= np.linalg.norm(centros, axis=1, keepdims=True)
+        for g in grupos:
+            if not any(g is x for x in grandes):
+                for i in g:
+                    grandes[int((centros @ H[i]).argmax())].append(i)
+        grupos = grandes
+    grupos.sort(key=lambda g: -duracion(g))
+    persona = {indices[i]: p for p, g in enumerate(grupos, start=1) for i in g}
+    resultado, anterior = [], 1
+    for k in range(len(frases)):
+        anterior = persona.get(k, anterior)  # frase muy corta: la misma persona de antes
+        resultado.append(anterior)
+    return resultado
 
 TITULO = "Grabadora de reuniones"
 RUTA_INICIO = os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu",
@@ -615,7 +697,10 @@ def transcribir_sesion(carpeta, avisar, cancelar=None):
 
         info = leer_info(carpeta) or {}
         duracion = max(info.get("duracion", 1), 1)
+        separar = bool(ajuste("separar_voces")) and hay_separador_voces()
         partes = []
+        frases_pc, audio_pc = [], None  # audio del PC, para separar a las personas
+        nota_voces = None
         for archivo, clave in (("mic.wav", "mic"), ("sistema.wav", "sistema")):
             quien = nombres[clave]
             revisar()
@@ -629,22 +714,46 @@ def transcribir_sesion(carpeta, avisar, cancelar=None):
                 audio = np.clip(audio * min(0.5 / pico, 80.0), -1, 1)
             segmentos, _ = modelo.transcribe(audio, language=idioma, vad_filter=True, beam_size=5)
             ultimo = -1
+            etiqueta = "los demás" if clave == "sistema" and separar else quien
             for s in segmentos:
                 revisar()
                 texto = s.text.strip()
                 if texto and not es_alucinacion(texto):
-                    partes.append((s.start, quien, texto))
+                    if clave == "sistema" and separar:
+                        frases_pc.append((s.start, s.end, texto))
+                    else:
+                        partes.append((s.start, quien, texto))
                 pct = min(99, int(s.end / duracion * 100))
                 if pct // 5 != ultimo:
                     ultimo = pct // 5
-                    guardar_info(carpeta, estado=f"Transcribiendo ({quien}) {pct}%")
+                    guardar_info(carpeta, estado=f"Transcribiendo ({etiqueta}) {pct}%")
                     avisar()
+            if clave == "sistema":
+                audio_pc = audio
+
+        if frases_pc:
+            def estado(texto):
+                guardar_info(carpeta, estado=texto)
+                avisar()
+            try:
+                personas = separar_voces(audio_pc, frases_pc, revisar, estado)
+                partes += [(ini, f"Persona {p}", texto)
+                           for (ini, _fin, texto), p in zip(frases_pc, personas)]
+                n = len(set(personas))
+                nota_voces = (f"Voces del PC: {n} persona{'s' if n != 1 else ''} distinta"
+                              f"{'s' if n != 1 else ''} (separadas por la voz; puede equivocarse)")
+            except Cancelada:
+                raise
+            except Exception as e:  # sin internet para el modelo, etc.: queda como antes
+                partes += [(ini, nombres["sistema"], texto) for ini, _fin, texto in frases_pc]
+                nota_voces = f"(No se pudieron separar las voces: {e})"
 
         partes.sort(key=lambda p: p[0])
         fecha = datetime.datetime.fromisoformat(info.get("fecha"))
         lineas = [
             f"Reunión del {fecha:%d/%m/%Y} a las {fecha:%H:%M}",
             f"Duración: {fmt_tiempo(duracion)}",
+        ] + ([nota_voces] if nota_voces else []) + [
             "-" * 50,
             "",
         ]
@@ -1028,6 +1137,8 @@ class App:
             "idioma": tk.StringVar(value=dict(IDIOMAS).get(ajuste("idioma"), IDIOMAS[0][1])),
             "nombre_yo": tk.StringVar(value=ajuste("nombre_yo")),
             "nombre_otra": tk.StringVar(value=ajuste("nombre_otra")),
+            "separar_voces": tk.BooleanVar(value=bool(ajuste("separar_voces"))
+                                           and hay_separador_voces()),
             "atajo_grabar": tk.StringVar(value=self.atajo_grabar),
             "atajo_pausa": tk.StringVar(value=self.atajo_pausa),
             "inicio": tk.BooleanVar(value=inicia_con_windows()),
@@ -1080,7 +1191,18 @@ class App:
         campo(f, 5, "Idioma:", ttk.Combobox(f, textvariable=var["idioma"], state="readonly",
                                             values=[i[1] for i in IDIOMAS]))
         campo(f, 6, "Tu nombre (micrófono):", ttk.Entry(f, textvariable=var["nombre_yo"]))
-        campo(f, 7, "Audio del PC (los demás):", ttk.Entry(f, textvariable=var["nombre_otra"]))
+        caja_voces = ttk.Checkbutton(
+            f, text="Separar las voces de los demás (Persona 1, Persona 2, Persona 3…)",
+            variable=var["separar_voces"])
+        caja_voces.grid(row=7, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        if hay_separador_voces():
+            nota(f, "Al transcribir, agrupa por su voz a quienes hablan por el PC. Suma ~1-2 min "
+                    "por hora de reunión y solo corre en la reunión que transcribas. "
+                    "En la transcripción en vivo siguen saliendo juntos.", 8)
+        else:
+            caja_voces.state(["disabled"])
+            nota(f, "Falta instalar: ejecuta instalar.bat (paquete sherpa-onnx).", 8)
+        campo(f, 9, "Si no se separan, llamarlos:", ttk.Entry(f, textvariable=var["nombre_otra"]))
 
         # Atajos
         f = seccion("⌨  Atajos de teclado")
@@ -1137,6 +1259,7 @@ class App:
             idioma=next(k for k, txt in IDIOMAS if txt == var["idioma"].get()),
             nombre_yo=var["nombre_yo"].get().strip() or "Yo",
             nombre_otra=var["nombre_otra"].get().strip() or "Otra persona",
+            separar_voces=var["separar_voces"].get(),
             atajo_grabar=g, atajo_pausa=p)
         if (g, p) != (self.atajo_grabar, self.atajo_pausa):
             self.atajos.parar()

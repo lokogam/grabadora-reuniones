@@ -3,3 +3,4 @@ numpy
 faster-whisper
 pystray
 Pillow
+sherpa-onnx
