@@ -16,6 +16,7 @@ Todo se guarda en:  Documentos\\Reuniones grabadas
 """
 import ctypes
 import datetime
+import gc
 import json
 import os
 import queue
@@ -575,6 +576,18 @@ def obtener_modelo():
         _modelo = WhisperModel(nombre, device="cpu", compute_type="int8")
         _modelo_nombre = nombre
     return _modelo
+
+
+def liberar_modelo():
+    """Saca Whisper de la memoria (ocupa ~1-3 GB). Se vuelve a cargar solo cuando haga falta."""
+    global _modelo, _modelo_nombre
+    if _modelo is not None and _candado.acquire(blocking=False):
+        try:
+            _modelo = None
+            _modelo_nombre = None
+            gc.collect()
+        finally:
+            _candado.release()
 
 
 def tomar_candado(cancelar):
@@ -1445,6 +1458,7 @@ class App:
             finally:
                 self.trabajos.pop(n, None)
                 self.avisar()
+                self.ordenes.put(("liberar",))
         threading.Thread(target=tarea, daemon=True).start()
         if refrescar:
             self.refrescar()
@@ -1609,6 +1623,8 @@ class App:
                 self.transcribir(datos[0])
             elif orden == "refrescar":
                 self.refrescar(forzar=True)
+            elif orden == "liberar":
+                self.liberar_si_libre()
             elif orden == "aviso":
                 if self.visible() or not self.icono:
                     messagebox.showinfo(datos[0], datos[1])
@@ -1825,6 +1841,12 @@ class App:
         finally:
             self.procesando -= 1
             self.avisar()
+            self.ordenes.put(("liberar",))
+
+    def liberar_si_libre(self):
+        """Si no se está grabando ni transcribiendo nada, suelta la memoria del modelo."""
+        if not self.grabando and not self.trabajos and not self.procesando:
+            liberar_modelo()
 
     def salir(self):
         """Cierra el programa de verdad (menú de la bandeja → Salir). True si cerró."""
