@@ -8,7 +8,9 @@ Grabadora de reuniones para Windows
   transcripcion_vivo.txt) y al detener hace una pasada final más cuidada.
 - Todo gratis y sin internet, con Whisper.
 - Separa lo que dijiste TÚ y lo que dijo LA OTRA PERSONA.
-- Guarda todo en una lista con fecha, hora y duración.
+- Vive en la bandeja de Windows (junto al reloj) y se controla con atajos de
+  teclado sin abrir ventanas:  Ctrl+Alt+G  grabar/detener,  Ctrl+Alt+P  pausar.
+- Puede arrancar sola con Windows, escondida en la bandeja.
 
 Todo se guarda en:  Documentos\\Reuniones grabadas
 """
@@ -19,9 +21,12 @@ import os
 import queue
 import random
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import wave
+from ctypes import wintypes
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
@@ -35,6 +40,13 @@ except ImportError:
     messagebox.showerror("Falta instalar", "Primero ejecuta 'instalar.bat'.")
     raise SystemExit
 
+try:
+    # Icono en la bandeja y notificaciones. Si falta, el programa funciona igual (sin bandeja).
+    import pystray
+    from PIL import Image, ImageDraw
+except ImportError:
+    pystray = None
+
 # ----------------------------- Ajustes -----------------------------
 SR = 16000            # calidad del audio (16 kHz es lo ideal para transcribir)
 BLOQUE = 1600         # 0.1 segundos por bloque
@@ -42,16 +54,39 @@ TEMA_PREDETERMINADO = "oscuro"   # "oscuro" o "claro"
 TEMAS = {
     "oscuro": dict(fondo="#1e1f22", panel="#2b2d31", campo="#25272b", texto="#e8e8ea",
                    suave="#9aa0a6", borde="#3a3d43", boton="#34373d", boton_activo="#454950",
-                   seleccion="#2f6fd6", rojo="#ff6b6b", verde="#5cd17a",
+                   seleccion="#2f6fd6", rojo="#ff6b6b", verde="#5cd17a", ambar="#f0b429",
                    yo="#6fb3ff", otra="#ffb066"),
     "claro": dict(fondo="#f3f3f5", panel="#e4e4e8", campo="#ffffff", texto="#1b1b1f",
                   suave="#666666", borde="#c4c4ca", boton="#e4e4e8", boton_activo="#d4d4da",
-                  seleccion="#2f6fd6", rojo="#d00000", verde="#1a8a1a",
+                  seleccion="#2f6fd6", rojo="#d00000", verde="#1a8a1a", ambar="#9a6700",
                   yo="#0b5cad", otra="#a14b00"),
 }
 MODELO = "small"     # "base" = más rápido, "small" = equilibrado, "medium" = más preciso
 CARPETA = os.path.join(os.path.expanduser("~"), "Documents", "Reuniones grabadas")
 os.makedirs(CARPETA, exist_ok=True)
+
+# Atajos de teclado globales (funcionan aunque la ventana esté cerrada o escondida).
+# Se pueden cambiar en config.json: "atajo_grabar" y "atajo_pausa".
+ATAJO_GRABAR = "ctrl+alt+g"   # empezar / detener
+ATAJO_PAUSA = "ctrl+alt+p"    # pausar / reanudar
+
+TITULO = "Grabadora de reuniones"
+RUTA_INICIO = os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu",
+                           "Programs", "Startup", f"{TITULO}.lnk")
+NOMBRE_MUTEX = "Local\\GrabadoraReuniones_Unica"
+NOMBRE_EVENTO = "Local\\GrabadoraReuniones_Mostrar"
+
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.CreateMutexW.restype = wintypes.HANDLE
+_k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+_k32.CreateEventW.restype = wintypes.HANDLE
+_k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+_k32.OpenEventW.restype = wintypes.HANDLE
+_k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+_k32.SetEvent.argtypes = [wintypes.HANDLE]
+_k32.WaitForSingleObject.restype = wintypes.DWORD
+_k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_k32.GetCurrentThreadId.restype = wintypes.DWORD
 
 
 # ----------------------------- Utilidades -----------------------------
@@ -106,6 +141,18 @@ def leer_pcm(ruta, desde=0):
         f.seek(desde * 2)
         datos = f.read()
     return np.frombuffer(datos[:len(datos) // 2 * 2], np.int16)
+
+
+def igualar_pistas(carpeta):
+    """Rellena con silencio la pista más corta para que mic y sistema sigan sincronizadas
+    (se usa al reanudar después de una pausa)."""
+    rutas = [os.path.join(carpeta, f"{k}.pcm") for k in ("mic", "sistema")]
+    tamanos = [os.path.getsize(r) if os.path.exists(r) else 0 for r in rutas]
+    mayor = max(tamanos)
+    for r, t in zip(rutas, tamanos):
+        if t < mayor:
+            with open(r, "ab") as f:
+                f.write(b"\0" * (mayor - t))
 
 
 def finalizar_audio(carpeta):
@@ -189,25 +236,214 @@ def guardar_info(carpeta, **cambios):
         json.dump(info, f, ensure_ascii=False, indent=2)
 
 
+# ----------------------------- Una sola copia abierta -----------------------------
+_mutex = None
+
+
+def otra_copia_abierta():
+    """True si el programa ya está abierto (p. ej. arrancó con Windows y está en la bandeja)."""
+    global _mutex
+    _mutex = _k32.CreateMutexW(None, False, NOMBRE_MUTEX)
+    return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+
+
+def pedir_a_la_otra_copia_que_se_muestre():
+    ev = _k32.OpenEventW(0x0002, False, NOMBRE_EVENTO)  # EVENT_MODIFY_STATE
+    if ev:
+        _k32.SetEvent(ev)
+
+
+def escuchar_otras_copias(al_llamar):
+    """Si alguien abre el programa otra vez (icono del escritorio), se muestra esta ventana."""
+    ev = _k32.CreateEventW(None, False, False, NOMBRE_EVENTO)
+
+    def bucle():
+        while True:
+            if _k32.WaitForSingleObject(ev, 0xFFFFFFFF) == 0:
+                al_llamar()
+    threading.Thread(target=bucle, daemon=True).start()
+
+
+# ----------------------------- Iniciar con Windows -----------------------------
+def inicia_con_windows():
+    return os.path.exists(RUTA_INICIO)
+
+
+def poner_inicio_con_windows(activar):
+    """Crea (o quita) el acceso directo en la carpeta Inicio de Windows.
+    Arranca con --oculta: sin ventana, solo el icono en la bandeja y los atajos."""
+    if not activar:
+        if os.path.exists(RUTA_INICIO):
+            os.remove(RUTA_INICIO)
+        return
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(pyw):
+        pyw = sys.executable
+    script = os.path.abspath(__file__)
+    ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:G_LNK);"
+          "$s.TargetPath=$env:G_PYW;"
+          "$s.Arguments='\"'+$env:G_PY+'\" --oculta';"
+          "$s.WorkingDirectory=$env:G_DIR;"
+          "$s.IconLocation=\"$env:SystemRoot\\System32\\SndVol.exe,0\";"
+          "$s.Save()")
+    env = dict(os.environ, G_LNK=RUTA_INICIO, G_PYW=pyw, G_PY=script,
+               G_DIR=os.path.dirname(script))
+    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                   env=env, creationflags=0x08000000, check=True, timeout=30)
+
+
+# ----------------------------- Atajos de teclado globales -----------------------------
+_MODIFICADORES = {"alt": 0x1, "ctrl": 0x2, "control": 0x2, "shift": 0x4, "mayus": 0x4, "win": 0x8}
+_TECLAS = {"espacio": 0x20, "space": 0x20, "pausa": 0x13, "pause": 0x13, "insert": 0x2D,
+           "inicio": 0x24, "home": 0x24, "fin": 0x23, "end": 0x23}
+
+
+def parsear_atajo(texto):
+    """'ctrl+alt+g' -> (modificadores, tecla) para RegisterHotKey."""
+    mods, vk = 0x4000, None  # 0x4000 = MOD_NOREPEAT (dejarla apretada no repite)
+    for parte in texto.lower().replace(" ", "").split("+"):
+        if parte in _MODIFICADORES:
+            mods |= _MODIFICADORES[parte]
+        elif parte in _TECLAS:
+            vk = _TECLAS[parte]
+        elif len(parte) == 1 and parte.isalnum():
+            vk = ord(parte.upper())
+        elif parte[:1] == "f" and parte[1:].isdigit() and 1 <= int(parte[1:]) <= 24:
+            vk = 0x6F + int(parte[1:])
+    return mods, vk
+
+
+def bonito(atajo):
+    return "+".join(p.capitalize() for p in atajo.replace(" ", "").split("+"))
+
+
+class Atajos:
+    """Registra los atajos en Windows y avisa cuando se aprietan, aunque la ventana
+    esté escondida o se esté usando otro programa (Meet, Teams, Zoom…)."""
+
+    def __init__(self, atajos, al_pulsar):
+        self.atajos = atajos  # [(accion, "ctrl+alt+g"), ...]
+        self.al_pulsar = al_pulsar
+        self.fallidos = []
+        self.hilo_id = None
+        self._listo = threading.Event()
+        threading.Thread(target=self._correr, daemon=True).start()
+        self._listo.wait(3)
+
+    def _correr(self):
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.hilo_id = _k32.GetCurrentThreadId()
+        registrados = []
+        for i, (_, texto) in enumerate(self.atajos, start=1):
+            mods, vk = parsear_atajo(texto)
+            if vk and u32.RegisterHotKey(None, i, mods, vk):
+                registrados.append(i)
+            else:
+                self.fallidos.append(texto)
+        self._listo.set()
+        msg = wintypes.MSG()
+        while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x0312 and 1 <= msg.wParam <= len(self.atajos):  # WM_HOTKEY
+                self.al_pulsar(self.atajos[msg.wParam - 1][0])
+        for i in registrados:
+            u32.UnregisterHotKey(None, i)
+
+    def parar(self):
+        if self.hilo_id:
+            ctypes.windll.user32.PostThreadMessageW(self.hilo_id, 0x0012, 0, 0)  # WM_QUIT
+
+
+def imagen_icono(grabando, pausado):
+    """Icono de la bandeja: gris = en espera, rojo = grabando, ámbar = en pausa."""
+    color = (232, 160, 32) if pausado else (220, 45, 45) if grabando else (105, 110, 120)
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((2, 2, 62, 62), fill=color)
+    d.rounded_rectangle((24, 12, 40, 38), radius=8, fill="white")   # micrófono
+    d.arc((17, 22, 47, 46), 0, 180, fill="white", width=4)
+    d.line((32, 46, 32, 53), fill="white", width=4)
+    d.line((24, 53, 40, 53), fill="white", width=4)
+    return img
+
+
+class Ayuda:
+    """Cartelito que aparece al dejar el mouse encima de un botón."""
+
+    def __init__(self, widget, texto):
+        self.widget, self.texto, self.ventana, self.espera = widget, texto, None, None
+        widget.bind("<Enter>", self._programar, add="+")
+        widget.bind("<Leave>", self._ocultar, add="+")
+        widget.bind("<ButtonPress>", self._ocultar, add="+")
+
+    def _programar(self, _e=None):
+        self.espera = self.widget.after(450, self._mostrar)
+
+    def _mostrar(self):
+        if self.ventana or not self.texto:
+            return
+        x = self.widget.winfo_rootx() + 10
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.ventana = tk.Toplevel(self.widget)
+        self.ventana.wm_overrideredirect(True)
+        self.ventana.wm_geometry(f"+{x}+{y}")
+        tk.Label(self.ventana, text=self.texto, bg="#111214", fg="#f0f0f0",
+                 font=("Segoe UI", 9), padx=8, pady=3).pack()
+
+    def _ocultar(self, _e=None):
+        if self.espera:
+            self.widget.after_cancel(self.espera)
+            self.espera = None
+        if self.ventana:
+            self.ventana.destroy()
+            self.ventana = None
+
+
 # ----------------------------- Grabación -----------------------------
 class Grabador:
     def __init__(self):
-        self.activo = False
+        self.activo = False      # los hilos están grabando ahora mismo
+        self.pausado = False
         self.errores = []
         self.hilos = []
-        self.inicio = 0.0
+        self.inicio = 0.0        # cuándo empezó el tramo actual (sin pausas)
+        self.acumulado = 0.0     # segundos grabados en tramos anteriores
         self.carpeta = None
         self.mic_nombre = None  # None = el micrófono predeterminado de Windows
 
     def iniciar(self, carpeta):
         self.carpeta = carpeta
         self.errores = []
+        self.acumulado = 0.0
+        self.pausado = False
+        self._arrancar()
+
+    def _arrancar(self):
         self.activo = True
         self.inicio = time.perf_counter()
         self.hilos = [threading.Thread(target=self._grabar, args=(k,), daemon=True)
                       for k in ("mic", "sistema")]
         for h in self.hilos:
             h.start()
+
+    def _parar_hilos(self):
+        self.activo = False
+        for h in self.hilos:
+            h.join(timeout=2)
+        self.acumulado += time.perf_counter() - self.inicio
+
+    def pausar(self):
+        if self.activo:
+            self._parar_hilos()
+            self.pausado = True
+
+    def reanudar(self):
+        if self.pausado:
+            igualar_pistas(self.carpeta)
+            self.pausado = False
+            self._arrancar()
+
+    def transcurrido(self):
+        return self.acumulado + (time.perf_counter() - self.inicio if self.activo else 0.0)
 
     def _grabar(self, clave):
         iniciar_com()
@@ -254,11 +490,10 @@ class Grabador:
                     pass
 
     def detener(self):
-        self.activo = False
-        duracion = time.perf_counter() - self.inicio
-        for h in self.hilos:
-            h.join(timeout=2)
-        return duracion
+        if self.activo:
+            self._parar_hilos()
+        self.pausado = False
+        return self.acumulado
 
 
 # ----------------------------- Transcripción -----------------------------
@@ -438,8 +673,12 @@ class Vivo:
 
 
 # ----------------------------- Ventana -----------------------------
+COLUMNAS = (("nombre", "Nombre", 24), ("fecha", "Fecha", 10), ("hora", "Hora", 6),
+            ("duracion", "Duración", 9), ("estado", "Estado", 30))
+
+
 class App:
-    def __init__(self, root):
+    def __init__(self, root, oculta=False):
         self.root = root
         self.grabador = Grabador()
         self.grabando = False
@@ -447,33 +686,51 @@ class App:
         self.procesando = 0
         self.cola = queue.Queue()
         self.cola_vivo = queue.Queue()
+        self.ordenes = queue.Queue()   # lo que piden los atajos y la bandeja (otros hilos)
         self.vivo = None
         self.quien_vivo = None
         self.carpeta_actual = None
+        self.filas = {}
+        self.firma_filas = None
+        self.seleccion = set()
+        self.icono = None
+        self.estado_icono = None
+        self.aviso_bandeja_dado = False
 
-        root.title("Grabadora de reuniones")
-        root.geometry("760x640")
-        root.minsize(620, 520)
+        cfg = leer_config()
+        self.atajo_grabar = cfg.get("atajo_grabar", ATAJO_GRABAR)
+        self.atajo_pausa = cfg.get("atajo_pausa", ATAJO_PAUSA)
+
+        root.title(TITULO)
+        root.geometry("920x700")
+        root.minsize(880, 560)
         self.estilo = ttk.Style()
-        self.tema = leer_config().get("tema", TEMA_PREDETERMINADO)
+        self.tema = cfg.get("tema", TEMA_PREDETERMINADO)
         if self.tema not in TEMAS:
             self.tema = TEMA_PREDETERMINADO
 
+        # --- arriba: grabar / pausar ---
         arriba = ttk.Frame(root, padding=12)
         arriba.pack(fill="x")
         self.boton = ttk.Button(arriba, text="●  Grabar", style="Grande.TButton",
-                                width=14, command=self.alternar)
+                                width=12, command=lambda: self.alternar("ventana"))
         self.boton.pack(side="left")
+        Ayuda(self.boton, f"Empezar / detener  ({bonito(self.atajo_grabar)})")
+        self.boton_pausa = ttk.Button(arriba, text="⏸  Pausar", style="Grande.TButton",
+                                      width=13, command=lambda: self.alternar_pausa("ventana"))
+        self.boton_pausa.pack(side="left", padx=(8, 0))
+        Ayuda(self.boton_pausa, f"Pausar / reanudar  ({bonito(self.atajo_pausa)})")
         self.etiqueta = ttk.Label(arriba, text="Listo para grabar", font=("Segoe UI", 12, "bold"))
         self.etiqueta.pack(side="left", padx=15)
         self.boton_tema = ttk.Button(arriba, command=self.cambiar_tema)
         self.boton_tema.pack(side="right")
 
+        # --- micrófono ---
         fila_mic = ttk.Frame(root, padding=(12, 0, 12, 8))
         fila_mic.pack(fill="x")
         ttk.Label(fila_mic, text="Micrófono:").pack(side="left")
         self.mics = listar_mics()
-        elegido = elegir_mic(self.mics, leer_config().get("micrófono"))
+        elegido = elegir_mic(self.mics, cfg.get("micrófono"))
         self.var_mic = tk.StringVar(value=elegido)
         self.aviso_mic = ttk.Label(fila_mic, text="")
         self.aviso_mic.pack(side="right", padx=(8, 0))
@@ -484,32 +741,48 @@ class App:
         self.combo_mic.bind("<<ComboboxSelected>>", self.cambiar_mic)
         self.grabador.mic_nombre = elegido
 
+        # --- lista de reuniones (cada fila con sus botones al frente) ---
         marco = ttk.Frame(root, padding=(12, 0))
         marco.pack(fill="x")
-        columnas = ("nombre", "fecha", "hora", "duracion", "estado")
-        self.tabla = ttk.Treeview(marco, columns=columnas, show="headings", selectmode="extended",
-                                  height=5)
-        for col, titulo, ancho in (("nombre", "Nombre", 180), ("fecha", "Fecha", 90),
-                                   ("hora", "Hora", 60), ("duracion", "Duración", 80),
-                                   ("estado", "Estado", 260)):
-            self.tabla.heading(col, text=titulo)
-            self.tabla.column(col, width=ancho, anchor="w")
-        barra = ttk.Scrollbar(marco, orient="vertical", command=self.tabla.yview)
-        self.tabla.configure(yscrollcommand=barra.set)
-        self.tabla.pack(side="left", fill="both", expand=True)
+        self.encabezado = tk.Frame(marco)
+        self.encabezado.pack(fill="x")
+        cuerpo = ttk.Frame(marco)
+        cuerpo.pack(fill="x")
+        self.lienzo = tk.Canvas(cuerpo, height=250, highlightthickness=1, bd=0,
+                                yscrollincrement=20)
+        barra = ttk.Scrollbar(cuerpo, orient="vertical", command=self.lienzo.yview)
+        self.lienzo.configure(yscrollcommand=barra.set)
         barra.pack(side="right", fill="y")
-        self.tabla.bind("<Double-1>", lambda e: self.abrir("transcripcion.txt"))
-        self.tabla.bind("<Control-a>", lambda e: self.tabla.selection_set(self.tabla.get_children()))
-        self.tabla.bind("<Delete>", lambda e: self.eliminar())
+        self.lienzo.pack(side="left", fill="x", expand=True)
+        self.filas_marco = tk.Frame(self.lienzo)
+        self.lienzo.create_window((0, 0), window=self.filas_marco, anchor="nw", tags="filas")
+        self.filas_marco.bind("<Configure>", lambda e: self.lienzo.configure(
+            scrollregion=self.lienzo.bbox("all")))
+        self.lienzo.bind("<Configure>", lambda e: self.lienzo.itemconfigure("filas", width=e.width))
+        root.bind_all("<MouseWheel>", self.rueda)
+        root.bind("<Control-a>", self.seleccionar_todas)
+        root.bind("<Delete>", lambda e: self.eliminar(sorted(self.seleccion)))
 
-        abajo = ttk.Frame(root, padding=12)
+        # --- abajo: atajos e inicio con Windows ---
+        abajo = ttk.Frame(root, padding=(12, 8, 12, 10))
         abajo.pack(side="bottom", fill="x")
+        self.ayuda_atajos = ttk.Label(
+            abajo, text=f"⌨  {bonito(self.atajo_grabar)}: grabar / detener     "
+                        f"{bonito(self.atajo_pausa)}: pausar / reanudar")
+        self.ayuda_atajos.pack(side="left")
+        ttk.Button(abajo, text="📁 Carpeta de reuniones",
+                   command=lambda: os.startfile(CARPETA)).pack(side="right")
+        self.var_inicio = tk.BooleanVar(value=inicia_con_windows())
+        ttk.Checkbutton(abajo, text="Iniciar con Windows (en la bandeja)",
+                        variable=self.var_inicio,
+                        command=self.cambiar_inicio).pack(side="right", padx=12)
 
+        # --- transcripción en vivo ---
         panel = ttk.LabelFrame(root, text="Transcripción en vivo", padding=6)
         panel.pack(fill="both", expand=True, padx=12, pady=(8, 0))
         self.estado_vivo = ttk.Label(panel, text="")
         self.estado_vivo.pack(anchor="w")
-        self.texto_vivo = tk.Text(panel, height=8, wrap="word", state="disabled",
+        self.texto_vivo = tk.Text(panel, height=6, wrap="word", state="disabled",
                                   font=("Segoe UI", 11), relief="flat", borderwidth=0,
                                   highlightthickness=1, padx=6, pady=4)
         barra_vivo = ttk.Scrollbar(panel, orient="vertical", command=self.texto_vivo.yview)
@@ -518,24 +791,101 @@ class App:
         self.texto_vivo.pack(side="left", fill="both", expand=True)
         self.texto_vivo.tag_configure("Yo", font=("Segoe UI", 10, "bold"))
         self.texto_vivo.tag_configure("Otra persona", font=("Segoe UI", 10, "bold"))
-        ttk.Button(abajo, text="📄 Ver texto",
-                   command=lambda: self.abrir("transcripcion.txt")).pack(side="left")
-        ttk.Button(abajo, text="🔊 Escuchar",
-                   command=lambda: self.abrir("reunion.wav")).pack(side="left", padx=6)
-        ttk.Button(abajo, text="📁 Abrir carpeta",
-                   command=lambda: self.abrir("")).pack(side="left")
-        ttk.Button(abajo, text="✏ Renombrar", command=self.renombrar).pack(side="left", padx=6)
-        ttk.Button(abajo, text="🗑 Eliminar", command=self.eliminar).pack(side="left")
-        ttk.Button(abajo, text="🔁 Transcribir de nuevo",
-                   command=self.retranscribir).pack(side="right")
 
         self.aplicar_tema()
         self.marcar_interrumpidas()
         self.nombrar_sin_nombre()
-        self.refrescar()
-        root.protocol("WM_DELETE_WINDOW", self.cerrar)
-        root.after(400, self.revisar_cola)
+        self.refrescar(forzar=True)
+        root.protocol("WM_DELETE_WINDOW", self.cerrar_ventana)
+
+        # Bandeja, atajos y "ya estaba abierto".
+        self.crear_icono()
+        self.atajos = Atajos([("grabar", self.atajo_grabar), ("pausa", self.atajo_pausa)],
+                             lambda accion: self.ordenes.put((accion, "atajo")))
+        escuchar_otras_copias(lambda: self.ordenes.put(("mostrar", None)))
+        if oculta and not self.icono:
+            root.deiconify()  # sin bandeja no hay dónde esconderse
+        if self.atajos.fallidos:
+            texto = (f"Otro programa ya usa {', '.join(bonito(a) for a in self.atajos.fallidos)}. "
+                     "Cámbialo en config.json (\"atajo_grabar\" / \"atajo_pausa\").")
+            root.after(1500, lambda: self.notificar(texto, "Atajo no disponible")
+                       if not self.visible() else
+                       messagebox.showwarning("Atajo no disponible", texto))
+        elif oculta and self.icono:
+            root.after(1500, lambda: self.notificar(
+                f"Lista en segundo plano. {bonito(self.atajo_grabar)} para grabar."))
+        root.after(300, self.revisar_cola)
         root.after(700, self.ofrecer_recuperar)
+
+    # --- bandeja y notificaciones ---
+    def crear_icono(self):
+        if pystray is None:
+            return
+        menu = pystray.Menu(
+            pystray.MenuItem("Abrir ventana", lambda: self.ordenes.put(("mostrar", None)),
+                             default=True),
+            pystray.MenuItem(lambda _i: "■  Detener grabación" if self.grabando else "●  Grabar",
+                             lambda: self.ordenes.put(("grabar", "bandeja"))),
+            pystray.MenuItem(lambda _i: "▶  Reanudar" if self.grabador.pausado else "⏸  Pausar",
+                             lambda: self.ordenes.put(("pausa", "bandeja")),
+                             enabled=lambda _i: self.grabando),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Iniciar con Windows",
+                             lambda: self.ordenes.put(("autoinicio", None)),
+                             checked=lambda _i: inicia_con_windows()),
+            pystray.MenuItem("Salir", lambda: self.ordenes.put(("salir", None))),
+        )
+        try:
+            self.icono = pystray.Icon("grabadora_reuniones", imagen_icono(False, False),
+                                      TITULO, menu)
+            threading.Thread(target=self.icono.run, daemon=True).start()
+            self.estado_icono = (False, False)
+        except Exception:
+            self.icono = None
+
+    def visible(self):
+        try:
+            return self.root.state() == "normal"
+        except tk.TclError:
+            return False
+
+    def notificar(self, texto, titulo=TITULO, solo_si_oculta=False):
+        """Aviso pequeño de Windows (abajo a la derecha), sin abrir ventanas."""
+        if not self.icono or (solo_si_oculta and self.visible()):
+            return
+        try:
+            self.icono.notify(texto, titulo)
+        except Exception:
+            pass
+
+    def mostrar(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(200, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
+        barra_titulo(self.root, self.tema == "oscuro")
+
+    def cerrar_ventana(self):
+        """La X esconde la ventana en la bandeja: los atajos siguen funcionando."""
+        if not self.icono:
+            self.salir()
+            return
+        self.root.withdraw()
+        if not self.aviso_bandeja_dado:
+            self.aviso_bandeja_dado = True
+            estado = "Sigue grabando" if self.grabando else "Sigo activa"
+            self.notificar(f"{estado} en la bandeja (junto al reloj). "
+                           f"{bonito(self.atajo_grabar)} para grabar o detener.")
+
+    def cambiar_inicio(self):
+        try:
+            poner_inicio_con_windows(self.var_inicio.get())
+        except Exception as e:
+            messagebox.showerror("Iniciar con Windows", f"No se pudo cambiar:\n\n{e}")
+        self.var_inicio.set(inicia_con_windows())
+        if self.icono:
+            self.icono.update_menu()
 
     # --- lista ---
     def sesiones(self):
@@ -547,7 +897,7 @@ class App:
             c = os.path.join(CARPETA, n)
             info = leer_info(c)
             if info and not info.get("estado", "").startswith(("✔", "Error")):
-                guardar_info(c, estado="Interrumpida → usa 'Transcribir de nuevo'")
+                guardar_info(c, estado="Interrumpida → usa 🔁 Transcribir de nuevo")
 
     # --- tema oscuro / claro ---
     def color(self, nombre):
@@ -568,16 +918,13 @@ class App:
         s.map("TButton", background=[("pressed", t["boton_activo"]), ("active", t["boton_activo"])],
               lightcolor=[("active", t["boton_activo"])], darkcolor=[("active", t["boton_activo"])])
         s.configure("Grande.TButton", font=("Segoe UI", 12, "bold"), padding=8)
+        s.configure("Icono.TButton", font=("Segoe UI", 10), padding=(5, 1), width=3)
+        s.configure("TCheckbutton", background=t["fondo"], foreground=t["texto"],
+                    indicatorbackground=t["campo"], indicatorforeground=t["texto"])
+        s.map("TCheckbutton", background=[("active", t["fondo"])])
         s.configure("TLabelframe", background=t["fondo"], bordercolor=t["borde"])
         s.configure("TLabelframe.Label", background=t["fondo"], foreground=t["texto"],
                     font=("Segoe UI", 10, "bold"))
-        s.configure("Treeview", background=t["campo"], fieldbackground=t["campo"],
-                    foreground=t["texto"], rowheight=24)
-        s.map("Treeview", background=[("selected", t["seleccion"])],
-              foreground=[("selected", "#ffffff")])
-        s.configure("Treeview.Heading", background=t["boton"], foreground=t["texto"],
-                    relief="flat", font=("Segoe UI", 10, "bold"))
-        s.map("Treeview.Heading", background=[("active", t["boton_activo"])])
         s.configure("TCombobox", background=t["boton"], fieldbackground=t["campo"],
                     foreground=t["texto"], arrowcolor=t["texto"], padding=4)
         s.map("TCombobox", fieldbackground=[("readonly", t["campo"])],
@@ -600,6 +947,19 @@ class App:
         except tk.TclError:
             pass
 
+        # Encabezado de la lista
+        for w in self.encabezado.winfo_children():
+            w.destroy()
+        self.encabezado.configure(bg=t["boton"])
+        # Misma letra que las filas (no negrita): así el ancho en caracteres coincide.
+        for _, titulo, ancho in COLUMNAS:
+            tk.Label(self.encabezado, text=titulo, width=ancho, anchor="w", bg=t["boton"],
+                     fg=t["suave"], font=("Segoe UI", 10), padx=4, pady=4).pack(side="left")
+        tk.Label(self.encabezado, text="Acciones", anchor="e", bg=t["boton"], fg=t["suave"],
+                 font=("Segoe UI", 10), padx=24, pady=4).pack(side="right")
+        self.lienzo.configure(bg=t["campo"], highlightbackground=t["borde"])
+        self.filas_marco.configure(bg=t["campo"])
+
         self.texto_vivo.configure(bg=t["campo"], fg=t["texto"], insertbackground=t["texto"],
                                   selectbackground=t["seleccion"], selectforeground="#ffffff",
                                   highlightbackground=t["borde"], highlightcolor=t["borde"])
@@ -607,7 +967,8 @@ class App:
         self.texto_vivo.tag_configure("Otra persona", foreground=t["otra"])
         self.estado_vivo.configure(foreground=t["suave"])
         self.aviso_mic.configure(foreground=t["suave"])
-        self.etiqueta.configure(foreground=t["rojo"] if self.grabando else t["verde"])
+        self.ayuda_atajos.configure(foreground=t["suave"])
+        self.pintar_etiqueta()
         self.boton_tema.configure(text="☀ Tema claro" if self.tema == "oscuro" else "🌙 Tema oscuro")
         barra_titulo(self.root, self.tema == "oscuro")
 
@@ -615,6 +976,7 @@ class App:
         self.tema = "claro" if self.tema == "oscuro" else "oscuro"
         guardar_config(tema=self.tema)
         self.aplicar_tema()
+        self.refrescar(forzar=True)
 
     # --- micrófono ---
     def actualizar_mics(self):
@@ -651,21 +1013,166 @@ class App:
             if info and not info.get("nombre"):
                 guardar_info(c, nombre=nombre_aleatorio())
 
-    def refrescar(self):
-        seleccion = self.tabla.selection()
-        self.tabla.delete(*self.tabla.get_children())
+    def datos_sesiones(self):
+        datos = []
         for n in self.sesiones():
             info = leer_info(os.path.join(CARPETA, n))
             if not info:
                 continue
-            fecha = datetime.datetime.fromisoformat(info["fecha"])
-            self.tabla.insert("", "end", iid=n, values=(
-                info.get("nombre", ""), f"{fecha:%d/%m/%Y}", f"{fecha:%H:%M}",
-                fmt_tiempo(info.get("duracion", 0)), info.get("estado", "")))
-        existentes = [s for s in seleccion if self.tabla.exists(s)]
-        if existentes:
-            self.tabla.selection_set(existentes)
+            try:
+                fecha = datetime.datetime.fromisoformat(info["fecha"])
+            except Exception:
+                continue
+            datos.append((n, {"nombre": info.get("nombre", ""), "fecha": f"{fecha:%d/%m/%Y}",
+                              "hora": f"{fecha:%H:%M}",
+                              "duracion": fmt_tiempo(info.get("duracion", 0)),
+                              "estado": info.get("estado", "")}))
+        return datos
 
+    def sesion_grabando(self):
+        if self.grabando and self.carpeta_actual:
+            return os.path.basename(self.carpeta_actual)
+        return None
+
+    def refrescar(self, forzar=False):
+        datos = self.datos_sesiones()
+        en_curso = self.sesion_grabando()
+        firma = [(n, n == en_curso) for n, _ in datos]
+        if forzar or firma != self.firma_filas:
+            for w in self.filas_marco.winfo_children():
+                w.destroy()
+            self.filas = {}
+            for n, _ in datos:
+                self.crear_fila(n, n == en_curso)
+            if not datos:
+                tk.Label(self.filas_marco, text="Todavía no hay reuniones. Pulsa ● Grabar o "
+                         f"{bonito(self.atajo_grabar)}.", bg=self.color("campo"),
+                         fg=self.color("suave"), font=("Segoe UI", 10), pady=20).pack(fill="x")
+            self.firma_filas = firma
+            self.lienzo.yview_moveto(0)
+        for n, valores in datos:
+            for clave, etiqueta in self.filas[n]["etiquetas"].items():
+                if etiqueta.cget("text") != valores[clave]:
+                    etiqueta.configure(text=valores[clave])
+        self.seleccion &= set(self.filas)
+        self.pintar_seleccion()
+        self.actualizar_controles()
+
+    def crear_fila(self, n, en_curso):
+        t = TEMAS[self.tema]
+        fila = tk.Frame(self.filas_marco, bg=t["campo"])
+        fila.pack(fill="x")
+        etiquetas = {}
+        for clave, _, ancho in COLUMNAS:
+            l = tk.Label(fila, width=ancho, anchor="w", bg=t["campo"], fg=t["texto"],
+                         font=("Segoe UI", 10), padx=4, pady=5)
+            l.pack(side="left")
+            etiquetas[clave] = l
+        acciones = tk.Frame(fila, bg=t["campo"])
+        acciones.pack(side="right", padx=4)
+        datos = {"marco": fila, "acciones": acciones, "etiquetas": etiquetas, "pausa": None}
+        if en_curso:
+            b_pausa = ttk.Button(acciones, style="Icono.TButton",
+                                 command=lambda: self.alternar_pausa("ventana"))
+            b_pausa.pack(side="left", padx=1, pady=2)
+            datos["pausa"] = b_pausa
+            datos["ayuda_pausa"] = Ayuda(b_pausa, "")
+            b_stop = ttk.Button(acciones, text="■", style="Icono.TButton",
+                                command=lambda: self.alternar("ventana"))
+            b_stop.pack(side="left", padx=1, pady=2)
+            Ayuda(b_stop, f"Detener y guardar  ({bonito(self.atajo_grabar)})")
+            b_txt = ttk.Button(acciones, text="📄", style="Icono.TButton",
+                               command=lambda: self.abrir(n, "transcripcion.txt"))
+            b_txt.pack(side="left", padx=1, pady=2)
+            Ayuda(b_txt, "Ver lo transcrito hasta ahora")
+        else:
+            for icono, ayuda, orden in (
+                    ("📄", "Ver texto", lambda: self.abrir(n, "transcripcion.txt")),
+                    ("🔊", "Escuchar", lambda: self.abrir(n, "reunion.wav")),
+                    ("📁", "Abrir carpeta", lambda: self.abrir(n, "")),
+                    ("✏", "Renombrar", lambda: self.renombrar(n)),
+                    ("🔁", "Transcribir de nuevo", lambda: self.retranscribir(n)),
+                    ("🗑", "Eliminar", lambda: self.eliminar([n]))):
+                b = ttk.Button(acciones, text=icono, style="Icono.TButton", command=orden)
+                b.pack(side="left", padx=1, pady=2)
+                Ayuda(b, ayuda)
+        tk.Frame(self.filas_marco, height=1, bg=t["borde"]).pack(fill="x")
+        for w in (fila, acciones, *etiquetas.values()):
+            w.bind("<Button-1>", lambda e, n=n: self.clic_fila(n))
+            w.bind("<Control-Button-1>", lambda e, n=n: self.clic_fila(n, sumar=True))
+            w.bind("<Double-1>", lambda e, n=n: self.abrir(n, "transcripcion.txt"))
+        self.filas[n] = datos
+
+    def pintar_seleccion(self):
+        t = TEMAS[self.tema]
+        en_curso = self.sesion_grabando()
+        for n, d in self.filas.items():
+            sel = n in self.seleccion
+            fondo = t["seleccion"] if sel else t["campo"]
+            for w in (d["marco"], d["acciones"]):
+                w.configure(bg=fondo)
+            for clave, l in d["etiquetas"].items():
+                color = "#ffffff" if sel else t["texto"]
+                if clave == "estado" and not sel:
+                    texto = l.cget("text")
+                    if n == en_curso:
+                        color = t["ambar"] if self.grabador.pausado else t["rojo"]
+                    elif texto.startswith("✔"):
+                        color = t["verde"]
+                    elif texto.startswith(("Error", "Interrumpida")):
+                        color = t["rojo"]
+                    else:
+                        color = t["ambar"]
+                l.configure(bg=fondo, fg=color)
+
+    def clic_fila(self, n, sumar=False):
+        if sumar:
+            self.seleccion ^= {n}
+        else:
+            self.seleccion = {n}
+        self.pintar_seleccion()
+
+    def seleccionar_todas(self, _e=None):
+        if self.root.focus_get() is self.texto_vivo:
+            return
+        self.seleccion = set(self.filas)
+        self.pintar_seleccion()
+
+    def rueda(self, e):
+        try:
+            w = self.root.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):
+            return
+        if w is not None and str(w).startswith(str(self.lienzo)):
+            self.lienzo.yview_scroll(int(-e.delta / 120), "units")
+
+    def actualizar_controles(self):
+        pausado = self.grabador.pausado
+        self.boton.configure(text="■  Detener" if self.grabando else "●  Grabar")
+        self.boton_pausa.configure(text="▶  Reanudar" if pausado else "⏸  Pausar",
+                                   state="normal" if self.grabando else "disabled")
+        d = self.filas.get(self.sesion_grabando() or "")
+        if d and d["pausa"]:
+            d["pausa"].configure(text="▶" if pausado else "⏸")
+            d["ayuda_pausa"].texto = (f"Reanudar  ({bonito(self.atajo_pausa)})" if pausado
+                                      else f"Pausar  ({bonito(self.atajo_pausa)})")
+        estado = (self.grabando, pausado)
+        if self.icono and estado != self.estado_icono:
+            self.estado_icono = estado
+            try:
+                self.icono.icon = imagen_icono(*estado)
+                self.icono.update_menu()
+            except Exception:
+                pass
+        if self.icono and not self.grabando:
+            self.icono.title = TITULO
+
+    def pintar_etiqueta(self):
+        if not self.grabando:
+            return self.etiqueta.configure(foreground=self.color("verde"))
+        self.etiqueta.configure(foreground=self.color("ambar" if self.grabador.pausado else "rojo"))
+
+    # --- cola: avisos de otros hilos, atajos y bandeja ---
     def revisar_cola(self):
         hay = False
         while not self.cola.empty():
@@ -679,7 +1186,23 @@ class App:
                 self.agregar_vivo(*datos)
             else:
                 self.estado_vivo.configure(text=datos[0])
-        self.root.after(400, self.revisar_cola)
+        while not self.ordenes.empty():
+            orden, *datos = self.ordenes.get_nowait()
+            if orden == "grabar":
+                self.alternar(datos[0])
+            elif orden == "pausa":
+                self.alternar_pausa(datos[0])
+            elif orden == "mostrar":
+                self.mostrar()
+            elif orden == "autoinicio":
+                self.var_inicio.set(not inicia_con_windows())
+                self.cambiar_inicio()
+            elif orden == "notificar":
+                self.notificar(*datos, solo_si_oculta=True)
+            elif orden == "salir":
+                if self.salir():
+                    return
+        self.root.after(300, self.revisar_cola)
 
     def agregar_vivo(self, inicio, quien, texto):
         t = self.texto_vivo
@@ -732,23 +1255,8 @@ class App:
     def avisar(self):
         self.cola.put(1)
 
-    def seleccionada(self):
-        sel = self.tabla.selection()
-        if not sel:
-            messagebox.showinfo("Elige una", "Primero selecciona una reunión de la lista.")
-            return None
-        if len(sel) > 1:
-            messagebox.showinfo("Elige solo una", "Esta opción funciona con una reunión a la vez.")
-            return None
-        return os.path.join(CARPETA, sel[0])
-
-    def abrir(self, archivo):
-        if archivo == "" and not self.tabla.selection():
-            os.startfile(CARPETA)
-            return
-        c = self.seleccionada()
-        if not c:
-            return
+    def abrir(self, n, archivo):
+        c = os.path.join(CARPETA, n)
         ruta = os.path.join(c, archivo) if archivo else c
         if archivo == "transcripcion.txt" and not os.path.exists(ruta):
             ruta = os.path.join(c, NOMBRE_VIVO)  # todavía no hay versión final: se abre el borrador
@@ -757,10 +1265,8 @@ class App:
         else:
             messagebox.showinfo("Todavía no", "Ese archivo aún no está listo.")
 
-    def renombrar(self):
-        c = self.seleccionada()
-        if not c:
-            return
+    def renombrar(self, n):
+        c = os.path.join(CARPETA, n)
         actual = (leer_info(c) or {}).get("nombre", "")
         nuevo = simpledialog.askstring("Renombrar", "Nombre de la reunión:",
                                        initialvalue=actual, parent=self.root)
@@ -769,23 +1275,24 @@ class App:
         guardar_info(c, nombre=nuevo.strip())
         self.refrescar()
 
-    def eliminar(self):
-        sel = self.tabla.selection()
-        if not sel:
-            messagebox.showinfo("Elige una", "Primero selecciona una o más reuniones de la lista.")
+    def eliminar(self, nombres):
+        nombres = [n for n in nombres if n != self.sesion_grabando()]
+        if not nombres:
+            if not self.seleccion:
+                messagebox.showinfo("Elige una", "Haz clic en una reunión (Ctrl+clic para varias).")
             return
-        if len(sel) == 1:
-            nombre = (leer_info(os.path.join(CARPETA, sel[0])) or {}).get("nombre") or sel[0]
+        if len(nombres) == 1:
+            nombre = (leer_info(os.path.join(CARPETA, nombres[0])) or {}).get("nombre") or nombres[0]
             pregunta = f"¿Eliminar la reunión «{nombre}»?"
         else:
-            pregunta = f"¿Eliminar las {len(sel)} reuniones seleccionadas?"
+            pregunta = f"¿Eliminar las {len(nombres)} reuniones seleccionadas?"
         if not messagebox.askyesno(
                 "Confirmar eliminación",
                 pregunta + "\n\nSe borrarán el audio y la transcripción. No se puede deshacer.",
                 icon="warning", default="no"):
             return
         fallos = []
-        for n in sel:
+        for n in nombres:
             try:
                 shutil.rmtree(os.path.join(CARPETA, n))
             except Exception as e:
@@ -795,15 +1302,15 @@ class App:
                                  "\n".join(fallos) + "\n\n(¿Se está transcribiendo o reproduciendo?)")
         self.refrescar()
 
-    # --- grabar ---
-    def alternar(self):
+    # --- grabar / pausar ---
+    def alternar(self, origen="ventana"):
         if not self.grabando:
             self.fecha_inicio = datetime.datetime.now()
             # La carpeta se crea YA: así, si se corta la luz, queda algo que recuperar.
             carpeta = os.path.join(CARPETA, f"{self.fecha_inicio:%Y-%m-%d_%H-%M-%S}")
             os.makedirs(carpeta, exist_ok=True)
             guardar_info(carpeta, fecha=self.fecha_inicio.isoformat(timespec="seconds"),
-                         duracion=0, nombre=nombre_aleatorio(), estado="Grabando…")
+                         duracion=0, nombre=nombre_aleatorio(), estado="🔴 Grabando…")
             self.carpeta_actual = carpeta
             self.grabador.iniciar(carpeta)
             self.limpiar_vivo()
@@ -811,30 +1318,66 @@ class App:
             self.vivo.iniciar()
             self.grabando = True
             self.aviso_error_mostrado = False
-            self.boton.configure(text="■  Detener")
             self.refrescar()
             self.tic()
+            if origen != "ventana":
+                self.notificar(f"🔴 Grabando. {bonito(self.atajo_grabar)} para detener, "
+                               f"{bonito(self.atajo_pausa)} para pausar.")
         else:
             self.grabando = False
-            self.boton.configure(text="●  Grabar")
             self.etiqueta.configure(text="Guardando…")
             duracion = self.grabador.detener()
             carpeta, vivo = self.carpeta_actual, self.vivo
             self.vivo = None
             guardar_info(carpeta, duracion=duracion, estado="Guardando audio…")
             self.refrescar()
-            self.etiqueta.configure(text="Listo para grabar", foreground=self.color("verde"))
+            self.etiqueta.configure(text="Listo para grabar")
+            self.pintar_etiqueta()
             threading.Thread(target=self.procesar, args=(carpeta, vivo), daemon=True).start()
+            if origen != "ventana":
+                self.notificar(f"✔ Reunión guardada ({fmt_tiempo(duracion)}). "
+                               "Transcribiendo; te aviso cuando termine.")
+
+    def alternar_pausa(self, origen="ventana"):
+        if not self.grabando:
+            if origen != "ventana":
+                self.notificar(f"No hay grabación en curso. {bonito(self.atajo_grabar)} para empezar.")
+            return
+        if self.grabador.pausado:
+            self.grabador.reanudar()
+            guardar_info(self.carpeta_actual, estado="🔴 Grabando…")
+            aviso = "▶ Grabación reanudada."
+        else:
+            self.grabador.pausar()
+            guardar_info(self.carpeta_actual, estado="⏸ En pausa")
+            aviso = f"⏸ En pausa. {bonito(self.atajo_pausa)} para seguir grabando."
+        self.refrescar()
+        self.pintar_etiqueta()
+        if origen != "ventana":
+            self.notificar(aviso)
 
     def tic(self):
         if not self.grabando:
             return
-        seg = time.perf_counter() - self.grabador.inicio
-        self.etiqueta.configure(text=f"🔴 Grabando…  {fmt_tiempo(seg)}", foreground=self.color("rojo"))
+        seg = self.grabador.transcurrido()
+        if self.grabador.pausado:
+            texto = f"⏸ En pausa  {fmt_tiempo(seg)}"
+        else:
+            texto = f"🔴 Grabando…  {fmt_tiempo(seg)}"
+        self.etiqueta.configure(text=texto)
+        self.pintar_etiqueta()
+        d = self.filas.get(self.sesion_grabando() or "")
+        if d:
+            d["etiquetas"]["duracion"].configure(text=fmt_tiempo(seg))
+        if self.icono:
+            self.icono.title = f"{TITULO}: {texto}"
         if self.grabador.errores and not self.aviso_error_mostrado:
             self.aviso_error_mostrado = True
-            messagebox.showwarning("Problema con el audio",
-                                   "No se pudo grabar:\n\n" + "\n".join(self.grabador.errores))
+            detalle = "No se pudo grabar:\n\n" + "\n".join(self.grabador.errores)
+            if self.visible() or not self.icono:
+                messagebox.showwarning("Problema con el audio", detalle)
+            else:
+                self.notificar(detalle, "Problema con el audio")
         self.root.after(500, self.tic)
 
     def procesar(self, carpeta, vivo):
@@ -846,16 +1389,16 @@ class App:
             guardar_info(carpeta, estado="En espera para transcribir…")
             self.avisar()
             transcribir_sesion(carpeta, self.avisar)
+            nombre = (leer_info(carpeta) or {}).get("nombre", "")
+            self.ordenes.put(("notificar", f"📄 Transcripción lista: «{nombre}»."))
         except Exception as e:
             guardar_info(carpeta, estado=f"Error: {e}")
             self.avisar()
         finally:
             self.procesando -= 1
 
-    def retranscribir(self):
-        c = self.seleccionada()
-        if not c:
-            return
+    def retranscribir(self, n):
+        c = os.path.join(CARPETA, n)
         guardar_info(c, estado="En espera para transcribir…")
         self.refrescar()
 
@@ -871,13 +1414,14 @@ class App:
                 self.procesando -= 1
         threading.Thread(target=tarea, daemon=True).start()
 
-    def cerrar(self):
+    def salir(self):
+        """Cierra el programa de verdad (menú de la bandeja → Salir). True si cerró."""
         if self.grabando:
             if not messagebox.askyesno(
                     "Grabando",
                     "Estás grabando. ¿Detener y cerrar?\n\nLo grabado hasta ahora está guardado: "
                     "la próxima vez que abras el programa podrás recuperarlo y transcribirlo."):
-                return
+                return False
             self.grabando = False
             self.grabador.detener()  # deja los archivos de audio bien cerrados
             if self.vivo:
@@ -885,9 +1429,16 @@ class App:
         elif self.procesando:
             if not messagebox.askyesno("Transcribiendo",
                                        "Todavía se está transcribiendo. Si cierras, después puedes "
-                                       "usar 'Transcribir de nuevo'. ¿Cerrar igual?"):
-                return
+                                       "usar 🔁 Transcribir de nuevo. ¿Cerrar igual?"):
+                return False
+        self.atajos.parar()
+        if self.icono:
+            try:
+                self.icono.stop()
+            except Exception:
+                pass
         self.root.destroy()
+        return True
 
 
 def mostrar_error(tipo, valor, rastro):
@@ -900,7 +1451,15 @@ def mostrar_error(tipo, valor, rastro):
 
 
 if __name__ == "__main__":
+    oculta = "--oculta" in sys.argv
+    if otra_copia_abierta():
+        # Ya está abierta (p. ej. en la bandeja): se muestra esa en vez de abrir otra.
+        if not oculta:
+            pedir_a_la_otra_copia_que_se_muestre()
+        raise SystemExit
     ventana = tk.Tk()
+    if oculta:
+        ventana.withdraw()
     ventana.report_callback_exception = mostrar_error
-    App(ventana)
+    App(ventana, oculta=oculta)
     ventana.mainloop()

@@ -1,3 +1,5 @@
 soundcard>=0.4.3
 numpy
 faster-whisper
+pystray
+Pillow

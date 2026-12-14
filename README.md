@@ -10,7 +10,11 @@ Aplicación de escritorio para **Windows** que graba tus reuniones (Meet, Zoom, 
 - **Transcripción en vivo**: el texto aparece en pantalla mientras hablas y se va guardando en `transcripcion_vivo.txt`.
 - **Transcripción final** más cuidada al detener la grabación (`transcripcion.txt`).
 - **A prueba de apagones**: el audio se escribe en disco cada ~1 segundo. Si se va la luz o se cierra el programa, al abrirlo de nuevo ofrece **recuperar** la reunión.
-- **Lista de reuniones** con nombre, fecha, hora, duración y estado. Puedes renombrar, escuchar, abrir la carpeta, eliminar o volver a transcribir.
+- **Atajos de teclado globales**, sin abrir ventanas: **`Ctrl+Alt+G`** empieza o detiene la grabación y **`Ctrl+Alt+P`** la pausa o la reanuda. Funcionan aunque estés en Meet, Teams o Zoom; cada acción se confirma con un aviso pequeño de Windows.
+- **Vive en la bandeja** (junto al reloj): la **X** esconde la ventana y el programa sigue escuchando los atajos. Icono gris = en espera, rojo = grabando, ámbar = en pausa. Clic en el icono abre la ventana; clic derecho: grabar, pausar, iniciar con Windows, salir.
+- **Iniciar con Windows** (casilla abajo o menú de la bandeja): arranca escondido en la bandeja, listo para `Ctrl+Alt+G`.
+- **Pausar y reanudar** sin cortar la reunión: el tiempo en pausa no se graba y las dos pistas siguen sincronizadas.
+- **Lista de reuniones** con nombre, fecha, hora, duración y estado, y **los botones de cada reunión en su propia fila** (ver texto, escuchar, carpeta, renombrar, transcribir de nuevo, eliminar). La reunión en curso muestra ⏸ / ▶ y ■ en su fila.
 - Sube automáticamente el volumen de micrófonos muy bajos (por ejemplo, el de la cámara) para que la transcripción salga bien.
 - Recuerda el micrófono elegido.
 - **Tema oscuro** (predeterminado) **o claro**: se cambia con el botón de arriba a la derecha y se recuerda.
@@ -62,18 +66,21 @@ $s.Save()
 
 1. Abre el programa (icono del escritorio o **`Iniciar grabadora.bat`**).
 2. Elige tu **micrófono** en la lista. Si conectaste o quitaste uno con el programa abierto, pulsa **🔄 Actualizar** para volver a buscarlos.
-3. Pulsa **● Grabar**. Verás el tiempo en rojo y la transcripción en vivo abajo.
-4. Pulsa **■ Detener**. El audio se guarda y comienza la transcripción final (el estado se ve en la lista).
-5. Con una reunión seleccionada:
+3. Pulsa **● Grabar** (o **`Ctrl+Alt+G`** desde cualquier programa). Verás el tiempo en rojo y la transcripción en vivo abajo.
+4. **⏸ Pausar** (o **`Ctrl+Alt+P`**) detiene la grabación sin cerrarla; **▶ Reanudar** sigue en la misma reunión.
+5. Pulsa **■ Detener** (o **`Ctrl+Alt+G`** otra vez). El audio se guarda y comienza la transcripción final; un aviso te dice cuándo termina.
+6. Cada reunión tiene sus botones en su fila:
 
 | Botón | Qué hace |
 |---|---|
 | 📄 Ver texto | Abre la transcripción (doble clic en la fila hace lo mismo) |
 | 🔊 Escuchar | Reproduce el audio mezclado |
-| 📁 Abrir carpeta | Abre la carpeta de la reunión (o la general si no hay selección) |
+| 📁 Abrir carpeta | Abre la carpeta de la reunión (**📁 Carpeta de reuniones**, abajo, abre la general) |
 | ✏ Renombrar | Cambia el nombre de la reunión |
-| 🗑 Eliminar | Borra audio y transcripción (tecla `Supr`; `Ctrl+A` selecciona todas) |
 | 🔁 Transcribir de nuevo | Repite la transcripción (útil si se interrumpió) |
+| 🗑 Eliminar | Borra audio y transcripción. Clic selecciona, `Ctrl+clic` suma varias, `Ctrl+A` todas, `Supr` borra las seleccionadas |
+
+Los atajos se pueden cambiar en `config.json` con `"atajo_grabar"` y `"atajo_pausa"` (por ejemplo `"ctrl+shift+f9"`). Si otro programa ya usa la combinación, la grabadora lo avisa al abrir.
 
 ## 📁 Dónde se guarda todo
 
